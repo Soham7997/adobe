@@ -7,7 +7,8 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/ShardulNalegave/lucerna/ollama"
+	// "github.com/ShardulNalegave/lucerna/ollama" // Commented out
+	"github.com/ShardulNalegave/lucerna/gemini" // Added Gemini client
 	"github.com/ShardulNalegave/lucerna/utils"
 	"github.com/gen2brain/go-fitz"
 	"github.com/go-chi/chi/v5"
@@ -22,7 +23,7 @@ func mountPodcastsRoutes(r *chi.Mux) {
 
 func generatePodcast(w http.ResponseWriter, r *http.Request) {
 	remoteURL := os.Getenv("LUCERNA_TTS_SERVICE_URL")
-	o := r.Context().Value(utils.OllamaKey).(*ollama.Ollama)
+	// o := r.Context().Value(utils.OllamaKey).(*ollama.Ollama) // Commented out Ollama client
 
 	err := r.ParseMultipartForm(10 << 20) // 10 MB max memory
 	if err != nil {
@@ -56,12 +57,8 @@ func generatePodcast(w http.ResponseWriter, r *http.Request) {
 
 	log.Info().Msg("Generating transcript")
 
+	// --- PROMPT AND MESSAGES ARE KEPT EXACTLY THE SAME AS REQUESTED ---
 	ollamaMessages := make([]map[string]interface{}, 0)
-	// ollamaMessages = append(ollamaMessages, map[string]interface{}{
-	// 	"role": "user",
-	// 	"content": "Generate podcast transcript for the following paper:-\n" + mdContent,
-	// })
-
 	ollamaMessages = append(ollamaMessages, map[string]interface{}{
 		"role": "user",
 		"content": mdContent + `
@@ -78,24 +75,70 @@ func generatePodcast(w http.ResponseWriter, r *http.Request) {
 		`,
 	})
 
-	ollamaPayload := map[string]interface{}{
-        // "model": "gemma3:4b",
-		"model": "llama3.2:3b",
-		"stream": false,
-		"messages": ollamaMessages,
+	// --- OLLAMA CODE IS COMMENTED OUT ---
+	/*
+		ollamaPayload := map[string]interface{}{
+			// "model": "gemma3:4b",
+			"model": "llama3.2:3b",
+			"stream": false,
+			"messages": ollamaMessages,
+		}
+
+		res, err := o.Chat(ollamaPayload)
+		if err != nil {
+			log.Error().Err(err).Msg("Could not get response from ollama")
+		}
+	*/
+
+	// +++ NEW GEMINI CODE +++
+	geminiClient, err := gemini.NewClient()
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to create Gemini client")
+		http.Error(w, "Failed to create Gemini client", http.StatusInternalServerError)
+		return
 	}
 
-	res, err := o.Chat(ollamaPayload)
-	if err != nil {
-		log.Error().Err(err).Msg("Could not get response from ollama")
+	// Transform the existing message structure to what Gemini expects
+	geminiContents := make([]gemini.Content, 0, len(ollamaMessages))
+	for _, msg := range ollamaMessages {
+		role, _ := msg["role"].(string)
+		content, _ := msg["content"].(string)
+
+		// Gemini uses "user" and "model" roles. We'll assume all are "user" for this prompt.
+		if role == "user" {
+			geminiContents = append(geminiContents, gemini.Content{
+				Role:  "user",
+				Parts: []gemini.Part{{Text: content}},
+			})
+		}
 	}
+
+	generatedText, err := geminiClient.GenerateContent(geminiContents)
+	if err != nil {
+		log.Error().Err(err).Msg("Could not get response from Gemini")
+		http.Error(w, "Could not get response from Gemini", http.StatusInternalServerError)
+		return
+	}
+	// --- END OF NEW GEMINI CODE ---
+
+
+	// To keep the rest of the function the same, we create a compatible struct.
+	// This ensures `res.Message.Content` works without any changes below.
+	var res struct {
+		Message struct {
+			Content string
+		}
+	}
+	res.Message.Content = generatedText
+	// +++ END OF COMPATIBILITY CODE +++
+
 
 	fmt.Println(res.Message.Content)
 
 	var body struct {
 		Transcript string `json:"transcript"`
 	}
-	body.Transcript = res.Message.Content
+	body.Transcript = res.Message.Content // This line now works without any changes
 
 	embeddingReq, _ := json.Marshal(body)
 	resp, err := http.Post(fmt.Sprintf("%s/generate", remoteURL), "application/json", bytes.NewBuffer(embeddingReq))
